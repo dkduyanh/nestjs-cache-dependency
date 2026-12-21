@@ -1,0 +1,164 @@
+import { Cache } from 'cache-manager';
+import { CacheDependencyService } from '../src';
+import { cacheManagerVersions, dataKey } from './helpers/caches';
+import { FakeClock, useFakeClock } from './helpers/clock';
+
+describe.each(cacheManagerVersions)(
+  'CacheDependencyService with cache-manager v$major',
+  ({ createCache }) => {
+    let clock: FakeClock;
+    let cache: Cache;
+    let service: CacheDependencyService;
+
+    beforeEach(() => {
+      clock = useFakeClock();
+      cache = createCache();
+      service = new CacheDependencyService(cache);
+    });
+
+    describe('set / get', () => {
+      it('returns null for a key that was never cached', async () => {
+        expect(await service.get('missing')).toBeNull();
+      });
+
+      it.each([
+        ['an object', { id: 1, tags: ['a', 'b'], nested: { ok: true } }],
+        ['an array of rows', [{ id: 1 }, { id: 2 }]],
+        ['an empty array', []],
+        ['a string', 'hello'],
+        ['a number', 42],
+        ['zero', 0],
+        ['false', false],
+      ])('round-trips %s', async (_label, value) => {
+        await service.set('key', value, null, ['dep']);
+
+        expect(await service.get('key')).toEqual(value);
+      });
+
+      it('accepts a single dependency key given as a string', async () => {
+        await service.set('key', 'value', null, 'dep' as unknown as string[]);
+        clock.advance();
+        await service.invalidate('dep');
+
+        expect(await service.get('key')).toBeNull();
+      });
+    });
+
+    describe('invalidate', () => {
+      it('invalidates every page that depends on the same key', async () => {
+        await service.set('posts:page:1', [{ id: 1 }], null, ['posts']);
+        await service.set('posts:page:2', [{ id: 2 }], null, ['posts']);
+        clock.advance();
+
+        await service.invalidate('posts');
+
+        expect(await service.get('posts:page:1')).toBeNull();
+        expect(await service.get('posts:page:2')).toBeNull();
+      });
+
+      it('keeps entries that do not depend on the invalidated key', async () => {
+        await service.set('posts:page:1', 'posts', null, ['posts']);
+        await service.set('users:page:1', 'users', null, ['users']);
+        clock.advance();
+
+        await service.invalidate('posts');
+
+        expect(await service.get('posts:page:1')).toBeNull();
+        expect(await service.get('users:page:1')).toBe('users');
+      });
+
+      it('invalidates an entry when any one of its dependencies changes', async () => {
+        await service.set('feed', 'data', null, ['posts', 'users']);
+        clock.advance();
+
+        await service.invalidate(['users']);
+
+        expect(await service.get('feed')).toBeNull();
+      });
+
+      it.each([
+        ['an empty array', []],
+        ['null', null],
+        ['undefined', undefined],
+      ])(
+        'keeps an entry whose dependencies are %s',
+        async (_label, dependencies) => {
+          await service.set(
+            'config',
+            'data',
+            null,
+            dependencies as unknown as string[],
+          );
+          clock.advance();
+
+          await service.invalidate('posts');
+
+          expect(await service.get('config')).toBe('data');
+        },
+      );
+
+      it('serves new data once the entry is cached again', async () => {
+        await service.set('posts:page:1', 'old', null, ['posts']);
+        clock.advance();
+        await service.invalidate('posts');
+        clock.advance();
+
+        await service.set('posts:page:1', 'new', null, ['posts']);
+
+        expect(await service.get('posts:page:1')).toBe('new');
+      });
+
+      it('returns true when given at least one key', async () => {
+        expect(await service.invalidate('posts')).toBe(true);
+        expect(await service.invalidate(['posts', 'users'])).toBe(true);
+      });
+    });
+
+    describe('delete', () => {
+      it('removes only the given entry', async () => {
+        await service.set('posts:page:1', 'one', null, ['posts']);
+        await service.set('posts:page:2', 'two', null, ['posts']);
+
+        await service.delete('posts:page:1');
+
+        expect(await service.get('posts:page:1')).toBeNull();
+        expect(await service.get('posts:page:2')).toBe('two');
+      });
+    });
+
+    describe('ttl', () => {
+      it('expires an entry after ttl milliseconds', async () => {
+        await service.set('key', 'value', 1_000, ['dep']);
+
+        clock.advance(999);
+        expect(await service.get('key')).toBe('value');
+
+        clock.advance(2);
+        expect(await service.get('key')).toBeNull();
+      });
+
+      it('keeps an entry without ttl', async () => {
+        await service.set('key', 'value', null, ['dep']);
+
+        clock.advance(365 * 24 * 60 * 60 * 1_000);
+
+        expect(await service.get('key')).toBe('value');
+      });
+    });
+
+    describe('unexpected data in the cache', () => {
+      beforeEach(() => {
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      });
+
+      it.each([
+        ['text that is not JSON', 'not json'],
+        ['JSON with the wrong shape', '[1, {"not": "an array"}]'],
+      ])('returns null instead of throwing for %s', async (_label, raw) => {
+        await cache.set(dataKey('key'), raw);
+
+        expect(await service.get('key')).toBeNull();
+      });
+    });
+  },
+);
