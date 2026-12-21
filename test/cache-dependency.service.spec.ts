@@ -161,6 +161,138 @@ describe.each(cacheManagerVersions)(
       });
     });
 
+    describe('getOrSet', () => {
+      it('loads and caches the data on a miss', async () => {
+        const factory = jest.fn(async () => 'data');
+
+        expect(await service.getOrSet('key', factory, null, ['dep'])).toBe(
+          'data',
+        );
+
+        expect(factory).toHaveBeenCalledTimes(1);
+        expect(await service.get('key')).toBe('data');
+      });
+
+      it('returns the cached data without calling factory', async () => {
+        await service.set('key', 'cached', null, ['dep']);
+        const factory = jest.fn(async () => 'loaded');
+
+        expect(await service.getOrSet('key', factory, null, ['dep'])).toBe(
+          'cached',
+        );
+
+        expect(factory).not.toHaveBeenCalled();
+      });
+
+      it('loads again after the dependency is invalidated', async () => {
+        await service.getOrSet('posts:page:1', () => 'old', null, ['posts']);
+        await service.invalidate('posts');
+
+        expect(
+          await service.getOrSet('posts:page:1', () => 'new', null, ['posts']),
+        ).toBe('new');
+      });
+
+      it('does not keep data loaded before a concurrent invalidation', async () => {
+        let database = 'v1';
+        const loaded = await service.getOrSet(
+          'posts:page:1',
+          async () => {
+            const rows = database; // request A reads the database
+            database = 'v2'; // request B writes to the database...
+            await service.invalidate('posts'); // ...and invalidates
+            return rows;
+          },
+          null,
+          ['posts'],
+        );
+
+        expect(loaded).toBe('v1'); // request A still answers with what it read
+        expect(await service.get('posts:page:1')).toBeNull();
+        expect(
+          await service.getOrSet('posts:page:1', () => database, null, [
+            'posts',
+          ]),
+        ).toBe('v2');
+      });
+
+      it('keeps data when a concurrent invalidation targets another dependency', async () => {
+        await service.getOrSet(
+          'posts:page:1',
+          async () => {
+            await service.invalidate('users');
+            return 'posts';
+          },
+          null,
+          ['posts'],
+        );
+
+        expect(await service.get('posts:page:1')).toBe('posts');
+      });
+
+      it.each([
+        ['a single key', 'posts'],
+        ['an array of keys', ['posts']],
+        ['an empty array', []],
+        ['null', null],
+      ])(
+        'accepts dependency keys given as %s',
+        async (_label, dependencyKeys) => {
+          await service.getOrSet('key', () => 'data', null, dependencyKeys);
+
+          expect(await service.get('key')).toBe('data');
+        },
+      );
+
+      it.each([
+        ['null', null],
+        ['undefined', undefined],
+      ])('does not cache a %s result', async (_label, result) => {
+        const factory = jest.fn(() => result);
+
+        await service.getOrSet('key', factory, null, ['dep']);
+        await service.getOrSet('key', factory, null, ['dep']);
+
+        expect(factory).toHaveBeenCalledTimes(2);
+      });
+
+      it.each([
+        ['zero', 0],
+        ['false', false],
+        ['an empty string', ''],
+        ['an empty array', []],
+      ])('caches %s', async (_label, result) => {
+        const factory = jest.fn(() => result);
+
+        await service.getOrSet('key', factory, null, ['dep']);
+
+        expect(await service.getOrSet('key', factory, null, ['dep'])).toEqual(
+          result,
+        );
+        expect(factory).toHaveBeenCalledTimes(1);
+      });
+
+      it('passes on an error from factory and caches nothing', async () => {
+        const factory = () => Promise.reject(new Error('database is down'));
+
+        await expect(
+          service.getOrSet('key', factory, null, ['dep']),
+        ).rejects.toThrow('database is down');
+
+        expect(await service.get('key')).toBeNull();
+      });
+
+      it('expires an entry after ttl milliseconds', async () => {
+        await service.getOrSet('key', () => 'value', 1_000, ['dep']);
+
+        clock.advance(999);
+        expect(await service.get('key')).toBe('value');
+
+        clock.advance(2);
+        expect(await service.get('key')).toBeNull();
+      });
+    });
+
     describe('delete', () => {
       it('removes only the given entry', async () => {
         await service.set('posts:page:1', 'one', null, ['posts']);

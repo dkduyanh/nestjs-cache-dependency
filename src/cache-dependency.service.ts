@@ -13,7 +13,9 @@ export class CacheDependencyService {
   ) {}
 
   /**
-   * Set cache with dependency keys
+   * Set cache with dependency keys.
+   * The dependency versions are read when set() is called, not when `value` was loaded:
+   * prefer getOrSet() when an invalidate() may run while the data is loading.
    * @param key string cache key
    * @param value cache value
    * @param ttl Time to live - amount of time in seconds that a response is cached before it is deleted
@@ -25,29 +27,43 @@ export class CacheDependencyService {
     ttl: number | null,
     dependencyKeys: string[],
   ): Promise<string> {
-    const cacheKey = this._buildDataCacheKey(key);
+    const dependencies: Dependency[] = await this._generateDependencyVersions(
+      this._buildDependencyCacheKeys(dependencyKeys),
+    );
+    return await this._setWithDependencies(key, value, ttl, dependencies);
+  }
 
-    //validate dependencies
-    if (isNil(dependencyKeys)) {
-      dependencyKeys = [];
-    } else if (!Array.isArray(dependencyKeys)) {
-      dependencyKeys = [dependencyKeys];
+  /**
+   * Get cached data, or load it with `factory` and cache it with dependency keys.
+   * Safe against an invalidate() that runs while `factory` is loading the data.
+   * @param key string cache key
+   * @param factory loads the data on a cache miss; a null or undefined result is not cached
+   * @param ttl Time to live in milliseconds; null uses the cache's default
+   * @param dependencyKeys
+   * @return the cached data, or the result of `factory`
+   */
+  async getOrSet<T>(
+    key: string,
+    factory: () => T | Promise<T>,
+    ttl: number | null,
+    dependencyKeys: string | string[],
+  ): Promise<T> {
+    const cached = await this.get<T>(key);
+    if (!isNil(cached)) {
+      return cached;
     }
 
-    dependencyKeys = dependencyKeys.map(dependency => {
-      return this._buildDependencyCacheKey(dependency);
-    });
-
+    // Rule: read the dependency versions BEFORE calling factory(), never after.
+    // If invalidate() runs while factory() is loading, the entry keeps the old versions and the
+    // next get() drops it. Reading them at set() time would mark the stale data as fresh.
     const dependencies: Dependency[] = await this._generateDependencyVersions(
-      dependencyKeys,
+      this._buildDependencyCacheKeys(dependencyKeys),
     );
-
-    //Set cache with dependencies
-    return await this.cacheManager.set(
-      cacheKey,
-      JSON.stringify([value, dependencies]),
-      !isNil(ttl) ? ttl: undefined,
-    );
+    const value = await factory();
+    if (!isNil(value)) {
+      await this._setWithDependencies(key, value, ttl, dependencies);
+    }
+    return value;
   }
 
   /**
@@ -256,6 +272,44 @@ export class CacheDependencyService {
       }
     }
     return isValid;
+  }
+
+  /**
+   * Store the data with the given dependency versions
+   * @param key string cache key
+   * @param value cache value
+   * @param ttl Time to live in milliseconds; null uses the cache's default
+   * @param dependencies dependency versions to store with the data
+   * @protected
+   */
+  protected async _setWithDependencies<T>(
+    key: string,
+    value: T,
+    ttl: number | null,
+    dependencies: Dependency[],
+  ): Promise<string> {
+    return await this.cacheManager.set(
+      this._buildDataCacheKey(key),
+      JSON.stringify([value, dependencies]),
+      !isNil(ttl) ? ttl : undefined,
+    );
+  }
+
+  /**
+   * Builds normalized dependency keys; accepts a single key, an array, null or undefined
+   * @param dependencyKeys
+   * @protected
+   */
+  protected _buildDependencyCacheKeys(
+    dependencyKeys: string | string[] | null | undefined,
+  ): string[] {
+    if (isNil(dependencyKeys)) {
+      return [];
+    }
+    const keys = Array.isArray(dependencyKeys)
+      ? dependencyKeys
+      : [dependencyKeys];
+    return keys.map(dependency => this._buildDependencyCacheKey(dependency));
   }
 
   /**

@@ -60,3 +60,27 @@ await this.cacheDependencyService.invalidate(['user-123']);
 console.log(await this.cacheDependencyService.get('user_42_profile')); //null
 console.log(await this.cacheDependencyService.get('user_42_stats')); //null
 ```
+
+## Avoid caching stale data with `getOrSet`
+
+`set()` reads the dependency versions when it is called, not when the data was loaded. If another request calls `invalidate()` in between, the old data is cached as fresh:
+
+1. Request A loads posts from the database (old data).
+2. Request B updates a post and calls `invalidate('posts')`.
+3. Request A calls `set()`: the old data is stored with the new version and served until the next `invalidate('posts')` or until its TTL ends.
+
+`getOrSet()` reads the versions before it loads the data, so in this case the entry is dropped on the next read:
+
+```typescript
+const posts = await this.cacheDependencyService.getOrSet(
+  `posts?page=${page}`,
+  () => this.postRepository.find({ skip: (page - 1) * 20, take: 20 }),
+  60_000, // ttl in milliseconds
+  ['posts'],
+);
+```
+
+- On a cache hit, the factory is not called.
+- A `null` or `undefined` result is not cached.
+- If the factory throws, nothing is cached and the error is passed on.
+- Call `invalidate()` after the database write is committed, not inside the transaction.
