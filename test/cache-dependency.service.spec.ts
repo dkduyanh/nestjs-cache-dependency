@@ -1,6 +1,6 @@
 import { Cache } from 'cache-manager';
 import { CacheDependencyService } from '../src';
-import { cacheManagerVersions, dataKey } from './helpers/caches';
+import { cacheManagerVersions, dataKey, dependencyKey } from './helpers/caches';
 import { FakeClock, useFakeClock } from './helpers/clock';
 
 describe.each(cacheManagerVersions)(
@@ -123,6 +123,41 @@ describe.each(cacheManagerVersions)(
       it('returns true when given at least one key', async () => {
         expect(await service.invalidate('posts')).toBe(true);
         expect(await service.invalidate(['posts', 'users'])).toBe(true);
+      });
+    });
+
+    // A dependency key can disappear: Redis maxmemory eviction, a manual DEL, or a
+    // failover to a replica that missed the write. A missing version must never match.
+    describe('missing dependency keys', () => {
+      it('keeps an invalidated entry invalid after its dependency key is evicted', async () => {
+        await service.set('posts:page:1', 'stale', 60_000, ['posts']);
+        await service.invalidate('posts');
+        expect(await service.get('posts:page:1')).toBeNull();
+
+        await cache.del(dependencyKey('posts'));
+
+        expect(await service.get('posts:page:1')).toBeNull();
+      });
+
+      it('drops an entry whose dependency key has been evicted', async () => {
+        await service.set('posts:page:1', 'data', 60_000, ['posts']);
+
+        await cache.del(dependencyKey('posts'));
+
+        expect(await service.get('posts:page:1')).toBeNull();
+      });
+
+      it('drops an entry cached by an older version with a null dependency version', async () => {
+        // Versions up to 3.0.x stored `version: null` on cache-manager v6.
+        await cache.set(
+          dataKey('posts:page:1'),
+          JSON.stringify([
+            'cached by 3.0.x',
+            [{ key: dependencyKey('posts'), version: null }],
+          ]),
+        );
+
+        expect(await service.get('posts:page:1')).toBeNull();
       });
     });
 

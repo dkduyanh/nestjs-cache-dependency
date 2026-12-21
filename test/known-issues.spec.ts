@@ -28,27 +28,11 @@ const knownBug = (affected = true): jest.It =>
 
 describe.each(cacheManagerVersions)(
   'Known issues with cache-manager v$major',
-  ({ major, createCache }) => {
+  ({ createCache }) => {
     beforeEach(() => {
       // Time never moves: every step of every test happens within one millisecond.
       useFakeClock();
     });
-
-    knownBug(major === 6)(
-      'an invalidated entry must stay invalid after its dependency key is evicted',
-      async () => {
-        const cache = createCache();
-        const service = new CacheDependencyService(cache);
-        await service.set('posts:page:1', 'stale', 60_000, ['posts']);
-        await service.invalidate('posts');
-        expect(await service.get('posts:page:1')).toBeNull();
-
-        // Redis maxmemory eviction, a manual DEL or a failover drops the key.
-        await cache.del(dependencyKey('posts'));
-
-        expect(await service.get('posts:page:1')).toBeNull();
-      },
-    );
 
     knownBug()(
       'with a per-instance memory store in front of a shared store, an invalidation on one instance must reach the others',

@@ -120,10 +120,12 @@ export class CacheDependencyService {
       dependencyKeys,
     );
 
-    //Find all unavailable dependencies, which don't have version (version token)
+    //Find all unavailable dependencies, which don't have version (version token).
+    //Do not check only `=== undefined`: cache-manager v6 returns null for a missing key (v7 returns
+    //undefined), so on v6 new dependencies would never get a version and entries would store null.
     const newDependencyKeys: string[] = [];
     for (const d of currentDependencies) {
-      if (d.version === undefined) {
+      if (isNil(d.version)) {
         newDependencyKeys.push(d.key);
       }
     }
@@ -242,7 +244,13 @@ export class CacheDependencyService {
         const dependencies: Dependency[] = await this._getDependencyVersions(
           dependencyKeys,
         );
-        if (isEqual(dependencies, cachedData[1])) {
+        // Rule: a missing version, stored or current, never counts as a match.
+        // Otherwise an entry cached before its dependency key existed (stored null) would become
+        // valid again once that key is evicted (current null on cache-manager v6), serving stale data.
+        const hasMissingVersion = [...cachedData[1], ...dependencies].some(
+          d => isNil(d?.version),
+        );
+        if (!hasMissingVersion && isEqual(dependencies, cachedData[1])) {
           isValid = true;
         }
       }
