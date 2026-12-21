@@ -18,7 +18,7 @@ import {
   createStoreWithFailingWrites,
   dependencyKey,
 } from './helpers/caches';
-import { FakeClock, useFakeClock } from './helpers/clock';
+import { useFakeClock } from './helpers/clock';
 
 const strict = process.env.KNOWN_BUGS === 'strict';
 
@@ -29,25 +29,10 @@ const knownBug = (affected = true): jest.It =>
 describe.each(cacheManagerVersions)(
   'Known issues with cache-manager v$major',
   ({ major, createCache }) => {
-    let clock: FakeClock;
-
     beforeEach(() => {
-      clock = useFakeClock();
+      // Time never moves: every step of every test happens within one millisecond.
+      useFakeClock();
     });
-
-    knownBug()(
-      'two invalidations within the same millisecond must not leave stale data',
-      async () => {
-        const service = new CacheDependencyService(createCache());
-
-        // No clock.advance(): every step happens within one millisecond.
-        await service.invalidate('posts'); // first write to the database
-        await service.set('posts:page:1', 'after first write', null, ['posts']);
-        await service.invalidate('posts'); // second write to the database
-
-        expect(await service.get('posts:page:1')).toBeNull();
-      },
-    );
 
     knownBug(major === 6)(
       'an invalidated entry must stay invalid after its dependency key is evicted',
@@ -55,7 +40,6 @@ describe.each(cacheManagerVersions)(
         const cache = createCache();
         const service = new CacheDependencyService(cache);
         await service.set('posts:page:1', 'stale', 60_000, ['posts']);
-        clock.advance();
         await service.invalidate('posts');
         expect(await service.get('posts:page:1')).toBeNull();
 
@@ -77,10 +61,8 @@ describe.each(cacheManagerVersions)(
           createCache({ stores: [new Keyv(), shared] }),
         );
         await instanceA.invalidate('posts');
-        clock.advance();
         await instanceA.set('posts:page:1', 'stale', null, ['posts']);
         expect(await instanceA.get('posts:page:1')).toBe('stale');
-        clock.advance();
 
         await instanceB.invalidate('posts');
 
@@ -96,7 +78,6 @@ describe.each(cacheManagerVersions)(
           createCache({ stores: [store.keyv] }),
         );
         await service.set('posts:page:1', 'stale', null, ['posts']);
-        clock.advance();
 
         store.failWrites(true);
         const result = await service
@@ -113,7 +94,6 @@ describe.each(cacheManagerVersions)(
         const cache = createCache();
         const service = new CacheDependencyService(cache);
         await service.set('user:1:profile', 'profile', 60_000, ['user-1']);
-        clock.advance();
         await service.invalidate('user-1');
         expect(await cache.get(dependencyKey('user-1'))).toBeDefined();
 

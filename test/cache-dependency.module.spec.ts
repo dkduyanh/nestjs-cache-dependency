@@ -21,7 +21,7 @@ describe('CacheDependencyModule', () => {
   });
 
   it('provides CacheDependencyService when CacheModule is registered globally', async () => {
-    const clock = useFakeClock();
+    useFakeClock(); // time never moves: set and invalidate happen within the same millisecond
     moduleRef = await Test.createTestingModule({
       imports: [
         CacheModule.register({ isGlobal: true }),
@@ -33,7 +33,6 @@ describe('CacheDependencyModule', () => {
     await service.set('posts:page:1', [{ id: 1 }], 60_000, ['posts']);
     expect(await service.get('posts:page:1')).toEqual([{ id: 1 }]);
 
-    clock.advance();
     await service.invalidate('posts');
     expect(await service.get('posts:page:1')).toBeNull();
   });

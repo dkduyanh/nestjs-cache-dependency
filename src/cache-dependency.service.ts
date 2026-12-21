@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
@@ -103,7 +104,7 @@ export class CacheDependencyService {
   }
 
   /**
-   * Generate dependency versions (timestamps) for the specified dependencies.
+   * Generate dependency versions (unique version tokens) for the specified dependencies.
    * This function will try to pull the dependency's versions from cache first.
    * Then force to generate versions of unavailable dependencies by calling {this._updateDependencyVersions}
    *
@@ -119,7 +120,7 @@ export class CacheDependencyService {
       dependencyKeys,
     );
 
-    //Find all unavailable dependencies, which don't have version (timestamp)
+    //Find all unavailable dependencies, which don't have version (version token)
     const newDependencyKeys: string[] = [];
     for (const d of currentDependencies) {
       if (d.version === undefined) {
@@ -164,7 +165,7 @@ export class CacheDependencyService {
 
   /**
    * Touch the dependencies to mark them have been changed.
-   * This function will force to update a new version (timestamp) for all specified dependencies
+   * This function will force to update a new version (unique version token) for all specified dependencies.
    * @param dependencyKeys Array of dependency keys
    * @return Array of Dependency objects
    * @protected
@@ -173,7 +174,9 @@ export class CacheDependencyService {
     dependencyKeys: Array<string>,
   ): Promise<Dependency[]> {
     const itemObjects = [];
-    const version = String(Date.now());
+    // Do not use `String(Date.now())`: it repeats within the same millisecond, so an
+    // invalidation could write the same version again and stale entries would stay valid.
+    const version = randomUUID();
 
     if (Array.isArray(dependencyKeys) && dependencyKeys.length > 0) {
       for (let i = 0; i < dependencyKeys.length; i++) {
@@ -188,7 +191,7 @@ export class CacheDependencyService {
    * Merge new list of dependency versions to the current.
    * @param arr1 array of current dependency versions
    * @param arr2 new list of dependency versions need to be merged
-   * @return the list of versions (timestamps) of the specified dependencies
+   * @return the list of versions (version tokens) of the specified dependencies
    */
   protected _mergeDependencyVersions = function (
     arr1: Dependency[],

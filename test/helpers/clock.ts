@@ -6,11 +6,13 @@ export interface FakeClock {
 /**
  * Replaces `Date.now()` with a clock that only moves when told to.
  *
- * Dependency versions are currently derived from `Date.now()`, so two writes in
- * the same millisecond can produce the same version. Tests of normal behaviour
- * call `advance()` between writes; tests that reproduce the same-millisecond
- * problem deliberately don't. The spy is restored after each test by
- * `restoreMocks` in jest.config.js.
+ * - Keyv computes entry expiry from `Date.now()`, so TTL tests advance the clock
+ *   instead of sleeping.
+ * - Without `advance()`, every write in a test happens within one millisecond.
+ *   This guards against dependency versions that repeat within a millisecond
+ *   (e.g. `Date.now()`), which would make invalidations silently fail.
+ *
+ * The spy is restored after each test by `restoreMocks` in jest.config.js.
  */
 export function useFakeClock(start = 1_700_000_000_000): FakeClock {
   let now = start;

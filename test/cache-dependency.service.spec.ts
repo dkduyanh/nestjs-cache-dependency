@@ -11,6 +11,8 @@ describe.each(cacheManagerVersions)(
     let service: CacheDependencyService;
 
     beforeEach(() => {
+      // The clock only moves when a test advances it, so every write in a test
+      // happens within the same millisecond unless the test says otherwise.
       clock = useFakeClock();
       cache = createCache();
       service = new CacheDependencyService(cache);
@@ -37,7 +39,6 @@ describe.each(cacheManagerVersions)(
 
       it('accepts a single dependency key given as a string', async () => {
         await service.set('key', 'value', null, 'dep' as unknown as string[]);
-        clock.advance();
         await service.invalidate('dep');
 
         expect(await service.get('key')).toBeNull();
@@ -48,7 +49,6 @@ describe.each(cacheManagerVersions)(
       it('invalidates every page that depends on the same key', async () => {
         await service.set('posts:page:1', [{ id: 1 }], null, ['posts']);
         await service.set('posts:page:2', [{ id: 2 }], null, ['posts']);
-        clock.advance();
 
         await service.invalidate('posts');
 
@@ -59,7 +59,6 @@ describe.each(cacheManagerVersions)(
       it('keeps entries that do not depend on the invalidated key', async () => {
         await service.set('posts:page:1', 'posts', null, ['posts']);
         await service.set('users:page:1', 'users', null, ['users']);
-        clock.advance();
 
         await service.invalidate('posts');
 
@@ -69,7 +68,6 @@ describe.each(cacheManagerVersions)(
 
       it('invalidates an entry when any one of its dependencies changes', async () => {
         await service.set('feed', 'data', null, ['posts', 'users']);
-        clock.advance();
 
         await service.invalidate(['users']);
 
@@ -89,7 +87,6 @@ describe.each(cacheManagerVersions)(
             null,
             dependencies as unknown as string[],
           );
-          clock.advance();
 
           await service.invalidate('posts');
 
@@ -99,13 +96,28 @@ describe.each(cacheManagerVersions)(
 
       it('serves new data once the entry is cached again', async () => {
         await service.set('posts:page:1', 'old', null, ['posts']);
-        clock.advance();
         await service.invalidate('posts');
-        clock.advance();
 
         await service.set('posts:page:1', 'new', null, ['posts']);
 
         expect(await service.get('posts:page:1')).toBe('new');
+      });
+
+      it('invalidates an entry cached right after a previous invalidation in the same millisecond', async () => {
+        await service.invalidate('posts'); // first write to the database
+        await service.set('posts:page:1', 'after first write', null, ['posts']);
+
+        await service.invalidate('posts'); // second write, same millisecond
+
+        expect(await service.get('posts:page:1')).toBeNull();
+      });
+
+      it('invalidates an entry in the same millisecond its dependency was first created', async () => {
+        await service.set('posts:page:1', 'data', null, ['posts']);
+
+        await service.invalidate('posts');
+
+        expect(await service.get('posts:page:1')).toBeNull();
       });
 
       it('returns true when given at least one key', async () => {
