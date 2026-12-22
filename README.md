@@ -118,3 +118,113 @@ if (!invalidated) {
 - Attach an error listener to each Keyv store (`keyv.on('error', ...)`), especially with Keyv 6: without one, Keyv 6 stops Node when a store reports an error while no call is running (a dropped connection, for example), or when a background write fails with `nonBlocking: true`.
 - To confirm the result, `invalidate()` reads the dependency keys before and after writing them. All keys are sent together, so a call costs 3 round-trips to the store however many keys it has.
 - With several stores (`stores: [memory, redis]`) or `nonBlocking: true`, the result only reflects the store that answers the read first.
+
+## Choosing a store
+
+`CacheDependencyService` uses the cache of `@nestjs/cache-manager`, so it works with any Keyv store. Register `CacheModule` with `isGlobal: true`, as in the examples below. Otherwise Nest cannot resolve `CacheDependencyService`.
+
+| Store                                                              | Several app instances | Set up                                                |
+| ------------------------------------------------------------------ | --------------------- | ----------------------------------------------------- |
+| In-memory (the default)                                            | No                    | A size limit                                          |
+| Redis, with `@keyv/redis`                                          | Yes                   | Timeouts, an eviction policy, an error listener       |
+| Memcached, with `@keyv/memcache`                                   | Yes                   | An error listener; short keys with `@keyv/memcache` 2 |
+| Multi-tier caching: memory, then Redis (`stores: [memory, redis]`) | No                    | See [Known limitations](#known-limitations)           |
+
+> **Note:** With Keyv 5, TypeScript can reject the store in `stores` with `TS2322 … Types have separate declarations of a private property`. Keyv 5 has separate types for CommonJS and ES modules, and your app and `@nestjs/cache-manager` can load different ones: `@nestjs/cache-manager` 12 is an ES module, 3.x is CommonJS. The code still runs correctly. Use Keyv 6 with `@nestjs/cache-manager` 12.0.5 or later, or cast the store (`as any`).
+
+### In-memory
+
+Each app instance has its own cache, and `invalidate()` only reaches the instance that calls it. Use it when the app runs as a single instance.
+
+Dependency keys never expire, so the cache keeps one key for every dependency ever used, for example one per post: `post-123`, `post-456`. The default store also keeps an expired entry until it is read again. Memory keeps growing. Bound it with `CacheableMemory` from the `cacheable` package:
+
+```typescript
+import { Module } from '@nestjs/common';
+import { CacheModule } from '@nestjs/cache-manager';
+import { CacheableMemory } from 'cacheable';
+import { Keyv } from 'keyv';
+import { CacheDependencyModule } from 'nestjs-cache-dependency';
+
+@Module({
+  imports: [
+    CacheModule.registerAsync({
+      isGlobal: true,
+      useFactory: () => ({
+        stores: [
+          new Keyv({
+            store: new CacheableMemory({
+              lruSize: 10_000, // keep at most 10,000 keys, drop the least recently used
+              checkInterval: 60_000, // remove expired keys every minute
+            }),
+          }),
+        ],
+      }),
+    }),
+    CacheDependencyModule.register(),
+  ],
+})
+export class AppModule {}
+```
+
+- `lruSize` is the only limit on dependency keys. Dropping one is safe: the entries that depend on it become a cache miss.
+- `checkInterval` removes expired entries that are never read again, so pass a TTL when caching data.
+
+### Redis
+
+Use `@keyv/redis`. By default its client waits for a reply forever: if Redis stops answering, `get()` and `invalidate()` wait too. Set timeouts and attach an error listener:
+
+```typescript
+import { Logger, Module } from '@nestjs/common';
+import { CacheModule } from '@nestjs/cache-manager';
+import { createKeyv } from '@keyv/redis';
+import { CacheDependencyModule } from 'nestjs-cache-dependency';
+
+const logger = new Logger('Redis');
+
+@Module({
+  imports: [
+    CacheModule.registerAsync({
+      isGlobal: true,
+      useFactory: () => {
+        const redis = createKeyv(
+          {
+            url: 'redis://localhost:6379',
+            pingInterval: 1_000,
+            socket: { socketTimeout: 5_000 },
+          },
+          { connectionTimeout: 5_000 },
+        );
+        redis.on('error', error => logger.error(error));
+        return { stores: [redis] };
+      },
+    }),
+    CacheDependencyModule.register(),
+  ],
+})
+export class AppModule {}
+```
+
+- `socket.socketTimeout`: a command that gets no reply within 5 s fails, and the client reconnects. Keep it above your slowest command.
+- `connectionTimeout`: a command that waits for that reconnection fails after 5 s. Without it, `invalidate()` still waits until Redis answers again with `@keyv/redis` 5.
+- `pingInterval`: keep it below `socketTimeout`. `socketTimeout` also closes an idle connection; regular pings keep it open.
+- With these values, while Redis does not answer, `get()` returns a miss after 5 s and `invalidate()` returns `false` after 15 s (3 round-trips).
+- Set `maxmemory` with the `allkeys-lru` or `allkeys-lfu` policy. Dependency keys never expire, so with other policies:
+  - `volatile-lru` and the other `volatile-*` policies evict only cached data, and dependency keys fill the memory. Amazon ElastiCache uses `volatile-lru` by default.
+  - Once memory is full, writes fail with `OOM`. This is also what `noeviction`, the Redis default, does. `invalidate()` then returns `false`, and stale entries can still be served.
+
+### Memcached
+
+Use `@keyv/memcache`, and attach an error listener (`keyv.on('error', ...)`).
+
+- Memcached drops the least recently used items when its memory is full, dependency keys included.
+- `@keyv/memcache` 6 (Keyv 6): without an error listener, the process crashes when memcached stops.
+- `@keyv/memcache` 2 (Keyv 5): memcached keys are limited to 250 bytes, and Keyv and this library add 12. Keep cache keys and dependency keys to 238 bytes or less (less with a `namespace`), or the call hangs. A connection that stops answering can also make calls hang. `@keyv/memcache` 6 has neither problem.
+
+## Known limitations
+
+- **Multi-tier caching with several instances.** With `stores: [memory, redis]`, each instance reads dependency versions from its own memory first, so it never sees an `invalidate()` made by another instance. It serves its entries until their TTL ends, or forever without one. With several instances, use only a shared store.
+- **Dependency keys never expire.** See [In-memory](#in-memory) and [Redis](#redis) to bound memory. Invalidated entries are not deleted either: they stay in the store until their TTL ends.
+- **Values are stored as JSON.** `Date` becomes a string, `Map` and `Set` become `{}`, class instances become plain objects, and `undefined` properties are dropped. `BigInt` values and circular references make `set()` and `getOrSet()` throw.
+- **A cached `null` reads as a miss.** `get()` returns `null` in both cases. `getOrSet()` does not cache `null` or `undefined`, so its factory runs on every call for data that does not exist.
+- **Key prefixes.** Entries are stored as `D_<key>` and dependency versions as `T_<key>`, in the same cache as the rest of the app. Writing or deleting such keys through `CACHE_MANAGER` invalidates entries.
+- **Keys from user input.** With pagination, keys often come from query parameters, for example `posts?page=${page}`. Every distinct key is a new entry, and every distinct dependency key is a new key that never expires. Allow only known parameters, cap values such as `page` and `limit`, and do not use free text as a dependency key.
