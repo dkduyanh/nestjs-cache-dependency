@@ -102,7 +102,7 @@ if (!invalidated) {
 - Set a TTL on cached data, so that stale data expires even if an invalidation is lost.
 - Whether a store error rejects depends on Keyv. When it does, `set()` and `getOrSet()` also reject if the cache cannot be written.
   - Keyv 5 hides it, unless `throwOnErrors` is enabled on both Keyv and the store adapter. `createKeyv(url, { throwOnErrors: true })` from `@keyv/redis` 5 does both.
-  - Keyv 6 rejects when no `error` listener is attached, and hides the error once one is.
-- Attach an error listener to each Keyv store (`keyv.on('error', ...)`), especially with Keyv 6 and `nonBlocking: true`: without one, a failed background write is an unhandled rejection, which stops Node by default.
+  - Keyv 6 rejects when no `error` listener is attached, and hides the error once one is. With Keyv 6, use `@nestjs/cache-manager` 12.0.5 or later: older versions do not recognise a Keyv 6 instance and wrap it in another Keyv that has no listener, so errors reject even when you attached one.
+- Attach an error listener to each Keyv store (`keyv.on('error', ...)`), especially with Keyv 6: without one, Keyv 6 stops Node when a store reports an error while no call is running (a dropped connection, for example), or when a background write fails with `nonBlocking: true`.
 - To confirm the result, `invalidate()` reads the dependency keys before and after writing them. All keys are sent together, so a call costs 3 round-trips to the store however many keys it has.
 - With several stores (`stores: [memory, redis]`) or `nonBlocking: true`, the result only reflects the store that answers the read first.

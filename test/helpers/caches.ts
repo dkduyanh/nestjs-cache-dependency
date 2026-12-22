@@ -1,6 +1,7 @@
 import { Cache, createCache as createCacheV7 } from 'cache-manager';
 import { createCache as createCacheV6 } from 'cache-manager-v6';
 import { Keyv, KeyvStoreAdapter } from 'keyv';
+import { Keyv as KeyvV6 } from 'keyv-v6';
 
 export interface CacheOptions {
   stores?: Keyv[];
@@ -71,6 +72,24 @@ export function createFlakyStore(options: { throwOnErrors?: boolean } = {}): {
     failReads: value => {
       map.failReads = value;
     },
+    failWrites: value => {
+      map.failWrites = value;
+    },
+  };
+}
+
+/**
+ * The same store on Keyv 6, which `npm install keyv` installs today. Keyv 6 has
+ * no `throwOnErrors`: it rethrows store errors unless an 'error' listener is attached.
+ */
+export function createFlakyStoreV6(): {
+  keyv: KeyvV6;
+  failWrites(value: boolean): void;
+} {
+  const map = new FlakyMap();
+  const keyv = new KeyvV6({ store: map });
+  return {
+    keyv,
     failWrites: value => {
       map.failWrites = value;
     },
