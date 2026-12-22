@@ -3,7 +3,11 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import * as isEqual from 'lodash.isequal';
-import { isNil } from "@nestjs/common/utils/shared.utils";
+
+// Do not import isNil from @nestjs/common/utils: it is not public API and may stop resolving in a
+// later NestJS.
+const isNil = (value: unknown): value is null | undefined =>
+  value === null || value === undefined;
 
 @Injectable()
 export class CacheDependencyService {
