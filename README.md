@@ -46,12 +46,18 @@ export class MyService {
 ```
 
 ## Examples 
+
+The third argument of `set()` and `getOrSet()` is the TTL in **milliseconds**:
+
+- `0`: the entry never expires.
+- `null` or `undefined`: the default TTL of the cache (`CacheModule.register({ ttl })`). Without one, the entry never expires.
+
 ```typescript
-// Set multiple cache with a dependency key 'user-123'
-await this.cacheDependencyService.set('user_42_profile', 'myprofile', 30, [
+// Set multiple cache with a dependency key 'user-123', for 30 seconds
+await this.cacheDependencyService.set('user_42_profile', 'myprofile', 30_000, [
   'user-123',
 ]);
-await this.cacheDependencyService.set('user_42_stats', 'mystats', 30, [
+await this.cacheDependencyService.set('user_42_stats', 'mystats', 30_000, [
   'user-123',
 ]);
 

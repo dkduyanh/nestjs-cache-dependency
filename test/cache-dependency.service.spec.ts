@@ -479,6 +479,30 @@ describe.each(cacheManagerVersions)(
 
         expect(await service.get('key')).toBe('value');
       });
+
+      it("uses the cache's default ttl when ttl is null", async () => {
+        const withDefault = new CacheDependencyService(
+          createCache({ ttl: 1_000 }),
+        );
+        await withDefault.set('key', 'value', null, ['dep']);
+
+        clock.advance(999);
+        expect(await withDefault.get('key')).toBe('value');
+
+        clock.advance(2);
+        expect(await withDefault.get('key')).toBeNull();
+      });
+
+      it('keeps an entry with ttl 0 even when the cache has a default ttl', async () => {
+        const withDefault = new CacheDependencyService(
+          createCache({ ttl: 1_000 }),
+        );
+        await withDefault.set('key', 'value', 0, ['dep']);
+
+        clock.advance(365 * 24 * 60 * 60 * 1_000);
+
+        expect(await withDefault.get('key')).toBe('value');
+      });
     });
 
     describe('unexpected data in the cache', () => {

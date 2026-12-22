@@ -23,7 +23,7 @@ export class CacheDependencyService {
    * prefer getOrSet() when an invalidate() may run while the data is loading.
    * @param key string cache key
    * @param value cache value
-   * @param ttl Time to live - amount of time in seconds that a response is cached before it is deleted
+   * @param ttl Time to live in milliseconds: 0 never expires, null uses the cache's default
    * @param dependencyKeys
    */
   async set<T>(
@@ -43,7 +43,7 @@ export class CacheDependencyService {
    * Safe against an invalidate() that runs while `factory` is loading the data.
    * @param key string cache key
    * @param factory loads the data on a cache miss; a null or undefined result is not cached
-   * @param ttl Time to live in milliseconds; null uses the cache's default
+   * @param ttl Time to live in milliseconds: 0 never expires, null uses the cache's default
    * @param dependencyKeys
    * @return the cached data, or the result of `factory`
    */
