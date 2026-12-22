@@ -14,14 +14,10 @@ module.exports = {
         diagnostics: { ignoreCodes: [151001] },
       },
     ],
-    // Do not load @nestjs/cache-manager 12 as is: it is ESM only, and Jest can require() ESM only
-    // from Node 24.9 with --experimental-vm-modules. Compile it to CommonJS instead.
-    '^.+\\.js$': [
-      'ts-jest',
-      { tsconfig: { allowJs: true }, diagnostics: false },
-    ],
+    // NestJS 12 and @nestjs/cache-manager 12 are ESM only: see test/esm-to-cjs.js.
+    '^.+\\.js$': '<rootDir>/test/esm-to-cjs.js',
   },
-  transformIgnorePatterns: ['/node_modules/(?!@nestjs/cache-manager/)'],
+  transformIgnorePatterns: ['/node_modules/(?!@nestjs/)'],
   restoreMocks: true,
   collectCoverageFrom: ['src/**/*.ts'],
   coverageDirectory: 'coverage',
