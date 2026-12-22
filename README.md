@@ -222,7 +222,9 @@ Use `@keyv/memcache`, and attach an error listener (`keyv.on('error', ...)`).
 
 ## Known limitations
 
-- **Multi-tier caching with several instances.** With `stores: [memory, redis]`, each instance reads dependency versions from its own memory first, so it never sees an `invalidate()` made by another instance. It serves its entries until their TTL ends, or forever without one. With several instances, use only a shared store.
+- **Multi-tier caching.** With `stores: [memory, redis]`, each app instance has its own memory tier, and `get()` and `invalidate()` read dependency versions from it first.
+  - With several app instances, an instance never sees an `invalidate()` made by another one. It serves its entries until their TTL ends, or forever without one. Use only a shared store.
+  - With one app instance, if the write to Redis fails, `invalidate()` still returns `true` without a warning, because the memory tier holds the new version. Once the memory tier loses the dependency key, after a restart or an eviction, stale entries come back from Redis.
 - **Dependency keys never expire.** See [In-memory](#in-memory) and [Redis](#redis) to bound memory. Invalidated entries are not deleted either: they stay in the store until their TTL ends.
 - **Values are stored as JSON.** `Date` becomes a string, `Map` and `Set` become `{}`, class instances become plain objects, and `undefined` properties are dropped. `BigInt` values and circular references make `set()` and `getOrSet()` throw.
 - **A cached `null` reads as a miss.** `get()` returns `null` in both cases. `getOrSet()` does not cache `null` or `undefined`, so its factory runs on every call for data that does not exist.
