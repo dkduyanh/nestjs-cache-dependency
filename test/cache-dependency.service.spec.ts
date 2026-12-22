@@ -510,6 +510,225 @@ describe.each(cacheManagerVersions)(
         });
       });
 
+      // A hot key misses right after invalidate() or when its TTL ends: every request that
+      // arrives while factory is loading must not query the database again.
+      describe('concurrent calls', () => {
+        const load = <T>(value: T) =>
+          jest.fn(async () => {
+            await new Promise(resolve => setImmediate(resolve)); // a database round-trip
+            return value;
+          });
+        const concurrently = <T>(count: number, call: () => Promise<T>) =>
+          Promise.all(Array.from({ length: count }, call));
+        const until = async (condition: () => boolean) => {
+          for (let i = 0; i < 100 && !condition(); i++) {
+            await new Promise(resolve => setImmediate(resolve));
+          }
+          expect(condition()).toBe(true);
+        };
+
+        it('call factory once for concurrent misses of the same key', async () => {
+          await service.invalidate('posts');
+          const factory = load([{ id: 1 }]);
+
+          const results = await concurrently(50, () =>
+            service.getOrSet('posts:page:1', factory, null, ['posts']),
+          );
+
+          expect(factory).toHaveBeenCalledTimes(1);
+          expect(results).toEqual(Array(50).fill([{ id: 1 }]));
+          expect(await service.get('posts:page:1')).toEqual([{ id: 1 }]);
+        });
+
+        it('call factory once and create a new dependency key once', async () => {
+          const set = jest.spyOn(cache, 'set');
+          const factory = load('data');
+
+          await concurrently(50, () =>
+            service.getOrSet('key', factory, null, ['new-dep']),
+          );
+
+          expect(factory).toHaveBeenCalledTimes(1);
+          expect(set.mock.calls.map(([key]) => key).sort()).toEqual([
+            dataKey('key'),
+            dependencyKey('new-dep'),
+          ]);
+          expect(await service.get('key')).toBe('data');
+        });
+
+        it('give each call its own copy of the data', async () => {
+          const rows = [{ id: 1, likedByMe: false }];
+
+          const [first, second, third] = await concurrently(3, () =>
+            service.getOrSet('posts:page:1', load(rows), null, ['posts']),
+          );
+          second[0].likedByMe = true; // one request adds a per-user field
+
+          expect(first).toBe(rows); // the call that loaded gets what factory returned
+          expect(first[0].likedByMe).toBe(false);
+          expect(third[0].likedByMe).toBe(false);
+          expect(third).not.toBe(first);
+        });
+
+        it('give the calls that join the data as a cache hit would', async () => {
+          const [first, second] = await concurrently(2, () =>
+            service.getOrSet('key', load({ at: new Date(0) }), null, ['dep']),
+          );
+
+          expect(first).toEqual({ at: new Date(0) });
+          expect(second).toEqual(await service.get('key'));
+          expect(second).toEqual({ at: new Date(0).toISOString() });
+        });
+
+        it.each([
+          ['this app instance', () => service],
+          ['another app instance', () => new CacheDependencyService(cache)],
+        ])(
+          'do not share a load that started before an invalidation from %s',
+          async (_label, invalidator) => {
+            let database = 'v1';
+            let release!: () => void;
+            const released = new Promise<void>(resolve => (release = resolve));
+            const factory = jest.fn(async () => {
+              const rows = database;
+              await released;
+              return rows;
+            });
+            const first = service.getOrSet('posts:page:1', factory, null, [
+              'posts',
+            ]);
+            await until(() => factory.mock.calls.length === 1); // request A reads v1
+
+            database = 'v2'; // request B writes to the database...
+            await invalidator().invalidate('posts'); // ...and invalidates
+            const second = service.getOrSet('posts:page:1', factory, null, [
+              'posts',
+            ]); // request C starts after the invalidation
+            release();
+
+            expect(await first).toBe('v1');
+            expect(await second).toBe('v2');
+            expect(factory).toHaveBeenCalledTimes(2);
+            expect(await service.get('posts:page:1')).toBe('v2');
+          },
+        );
+
+        it('do not share a load between different keys or dependency keys', async () => {
+          const factory = load('data');
+
+          await Promise.all([
+            service.getOrSet('posts:page:1', factory, null, ['posts']),
+            service.getOrSet('posts:page:2', factory, null, ['posts']),
+            service.getOrSet('posts:page:1', factory, null, ['users']),
+          ]);
+
+          expect(factory).toHaveBeenCalledTimes(3);
+        });
+
+        it('pass the error from factory to every call that shares it, then load again', async () => {
+          const factory = jest
+            .fn()
+            .mockRejectedValueOnce(new Error('database is down'))
+            .mockResolvedValue('data');
+
+          const results = await Promise.allSettled(
+            Array.from({ length: 3 }, () =>
+              service.getOrSet('key', factory, null, ['dep']),
+            ),
+          );
+
+          expect(results).toEqual(
+            Array(3).fill({
+              status: 'rejected',
+              reason: new Error('database is down'),
+            }),
+          );
+          expect(factory).toHaveBeenCalledTimes(1);
+          expect(await service.getOrSet('key', factory, null, ['dep'])).toBe(
+            'data',
+          );
+          expect(factory).toHaveBeenCalledTimes(2);
+        });
+
+        it('load again once the shared call has finished', async () => {
+          const factory = load('data');
+          await concurrently(3, () =>
+            service.getOrSet('key', factory, null, ['dep']),
+          );
+
+          await service.delete('key'); // the versions stay the same
+          await service.getOrSet('key', factory, null, ['dep']);
+
+          expect(factory).toHaveBeenCalledTimes(2);
+        });
+
+        it('share a null result without caching it', async () => {
+          const factory = load(null);
+
+          const results = await concurrently(3, () =>
+            service.getOrSet('key', factory, null, ['dep']),
+          );
+
+          expect(results).toEqual([null, null, null]);
+          expect(factory).toHaveBeenCalledTimes(1);
+          await service.getOrSet('key', factory, null, ['dep']);
+          expect(factory).toHaveBeenCalledTimes(2);
+        });
+
+        describe('when the cache fails', () => {
+          let warn: jest.SpyInstance;
+
+          beforeEach(() => {
+            warn = jest
+              .spyOn(Logger.prototype, 'warn')
+              .mockImplementation(() => undefined);
+          });
+
+          it('share the loaded data when the cache cannot be written', async () => {
+            const { store, service } = createServiceWithFlakyStore({
+              throwOnErrors: true,
+            });
+            await service.invalidate('dep');
+            store.failWrites(true);
+            const factory = load({ id: 1 });
+
+            const results = await concurrently(3, () =>
+              service.getOrSet('key', factory, null, ['dep']),
+            );
+
+            expect(results).toEqual(Array(3).fill({ id: 1 }));
+            expect(new Set(results).size).toBe(3);
+            expect(factory).toHaveBeenCalledTimes(1);
+            expect(warn).toHaveBeenCalledTimes(1);
+          });
+
+          it('call factory for each call when the cache cannot be read', async () => {
+            jest
+              .spyOn(cache, 'get')
+              .mockRejectedValue(new Error('Simulated store read failure'));
+            const factory = load('data');
+
+            await concurrently(3, () =>
+              service.getOrSet('key', factory, null, ['dep']),
+            );
+
+            expect(factory).toHaveBeenCalledTimes(3);
+          });
+
+          it('call factory for each call when the data cannot be serialized', async () => {
+            const factory = jest.fn(async () => ({ count: BigInt(1) }));
+
+            const results = await concurrently(3, () =>
+              service.getOrSet('key', factory, null, ['dep']),
+            );
+
+            expect(results).toEqual(Array(3).fill({ count: BigInt(1) }));
+            expect(new Set(results).size).toBe(3);
+            expect(factory).toHaveBeenCalledTimes(3);
+          });
+        });
+      });
+
       it('expires an entry after ttl milliseconds', async () => {
         await service.getOrSet('key', () => 'value', 1_000, ['dep']);
 

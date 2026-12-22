@@ -8,9 +8,20 @@ import { Cache } from 'cache-manager';
 const isNil = (value: unknown): value is null | undefined =>
   value === null || value === undefined;
 
+/** A getOrSet() call loading data on a miss, which concurrent misses of the same key can join. */
+type Load = {
+  // The dependency versions it read before calling factory(). Rejects if the cache cannot be read.
+  dependencies: Promise<Dependency[]>;
+  // The result of factory(), with the JSON the calls that join copy it from (missing if it cannot
+  // be serialized). Rejects with the error of factory().
+  result: Promise<{ value: unknown; json?: string }>;
+};
+
 @Injectable()
 export class CacheDependencyService {
   private readonly logger = new Logger(CacheDependencyService.name);
+  // Loads in progress in this process, by key and dependency keys.
+  private readonly loads = new Map<string, Load>();
 
   constructor(
     @Inject(CACHE_MANAGER)
@@ -43,6 +54,9 @@ export class CacheDependencyService {
    * Safe against an invalidate() that runs while `factory` is loading the data.
    * If the cache cannot be read or written, logs a warning and returns the result of `factory`
    * without caching it: only an error from `factory` rejects.
+   * Concurrent misses of the same key and dependency keys in this process share one call to
+   * `factory`, unless a dependency was invalidated after it started. The calls that join it get a
+   * copy of its data, as from a cache hit.
    * @param key string cache key
    * @param factory loads the data on a cache miss; a null or undefined result is not cached
    * @param ttl Time to live in milliseconds: 0 never expires, null uses the cache's default
@@ -55,31 +69,146 @@ export class CacheDependencyService {
     ttl: number | null,
     dependencyKeys: string | string[],
   ): Promise<T> {
-    let dependencies: Dependency[];
+    let dependencyCacheKeys: string[];
+    let loadKey: string;
+    let load: Load | undefined;
     try {
       const cached = await this.get<T>(key);
       if (!isNil(cached)) {
         return cached;
       }
-
-      // Rule: read the dependency versions BEFORE calling factory(), never after.
-      // If invalidate() runs while factory() is loading, the entry keeps the old versions and the
-      // next get() drops it. Reading them at set() time would mark the stale data as fresh.
-      dependencies = await this._generateDependencyVersions(
-        this._buildDependencyCacheKeys(dependencyKeys),
-      );
+      dependencyCacheKeys = this._buildDependencyCacheKeys(dependencyKeys);
+      loadKey = JSON.stringify([key, dependencyCacheKeys]);
+      load = this.loads.get(loadKey);
+      if (load && !(await this._canJoin(load, dependencyCacheKeys))) {
+        load = undefined;
+      }
     } catch (error) {
       // Do not let a cache error fail the call: the cache only saves a call to factory().
       this._warnNotCached(key, error);
       return await factory();
     }
-    const value = await factory();
-    if (!isNil(value)) {
-      await this._setWithDependencies(key, value, ttl, dependencies).catch(
-        (error: unknown) => this._warnNotCached(key, error),
-      );
+    if (load) {
+      // Rejects with the error of factory(), as for the call that started the load.
+      const { value, json } = await load.result;
+      if (isNil(value)) {
+        return value as T;
+      }
+      // Rule: give each call that joins its own copy, never the object factory() returned: a caller
+      // that changes it, for example to add per-user fields, would change it for the others too.
+      if (json !== undefined) {
+        return (JSON.parse(json) as [T, Dependency[]])[0];
+      }
+      // The data cannot be serialized, so it cannot be copied: load it again.
     }
-    return value;
+    return await this._load(key, loadKey, factory, ttl, dependencyCacheKeys);
+  }
+
+  /**
+   * Whether a call that missed can wait for a load already running for the same key and
+   * dependency keys, instead of calling factory() itself.
+   * Yes only if that load could read its dependency versions, and every version in the cache is
+   * still the one it read: then no invalidate() ran since it started, so its data is as fresh as
+   * a new load would be.
+   * Costs at most one round-trip (one read of the versions) and writes nothing.
+   * @param load the load already running
+   * @param dependencyCacheKeys the dependency cache keys of this call, the same as the load's
+   * @return TRUE to wait for the load, FALSE to load on our own.
+   * Rejects if the cache cannot be read.
+   */
+  private async _canJoin(
+    load: Load,
+    dependencyCacheKeys: string[],
+  ): Promise<boolean> {
+    const theirs = await load.dependencies.catch(() => undefined);
+    if (theirs === undefined) {
+      return false; // It could not read the versions, so it does not cache: load on our own.
+    }
+    // Rule: read the versions only after the load has read its own, never before: it may be
+    // creating a dependency key, and an earlier read would find that key missing.
+    const ours = await this._getDependencyVersions(dependencyCacheKeys);
+    // Rule: join only if every version is still the one the load read. Otherwise an invalidate()
+    // ran after the load started, and its data may be older than that invalidation.
+    return ours.every(
+      (d, i) =>
+        !isNil(d.version) &&
+        theirs[i]?.key === d.key &&
+        theirs[i]?.version === d.version,
+    );
+  }
+
+  /**
+   * Loads and caches the data for a call that missed and did not join a running load:
+   * 1. reads the dependency versions, creating the missing ones;
+   * 2. calls factory();
+   * 3. stores the result with those versions, and keeps its JSON for the calls that join.
+   * While it runs, it is in `loads`, so concurrent misses can join it (see _canJoin()). It is
+   * removed once it settles, on success or error.
+   * - The versions cannot be read: logs a warning and returns the result of factory() without
+   *   caching it. The calls that joined load on their own.
+   * - The cache cannot be written: logs a warning, then still returns and shares the result.
+   * - factory() rejects: this call and every call that joined reject with that error.
+   * @param key string cache key
+   * @param loadKey key of this load in `loads`: the key and the dependency cache keys
+   * @param factory loads the data
+   * @param ttl Time to live in milliseconds: 0 never expires, null uses the cache's default
+   * @param dependencyCacheKeys the dependency cache keys
+   * @return the result of factory() itself, not a copy
+   */
+  private async _load<T>(
+    key: string,
+    loadKey: string,
+    factory: () => T | Promise<T>,
+    ttl: number | null,
+    dependencyCacheKeys: string[],
+  ): Promise<T> {
+    // Rule: read the dependency versions BEFORE calling factory(), never after.
+    // If invalidate() runs while factory() is loading, the entry keeps the old versions and the
+    // next get() drops it. Reading them at set() time would mark the stale data as fresh.
+    const dependencies = this._generateDependencyVersions(dependencyCacheKeys);
+    const result = dependencies.then(async versions => {
+      const value = await factory();
+      if (isNil(value)) {
+        return { value };
+      }
+      // _setWithDependencies() resolves with the JSON it stored: reuse it for the copies.
+      let json: string | undefined = await this._setWithDependencies(
+        key,
+        value,
+        ttl,
+        versions,
+      ).catch((error: unknown) => {
+        this._warnNotCached(key, error);
+        return undefined;
+      });
+      if (typeof json !== 'string') {
+        try {
+          json = JSON.stringify([value, versions]);
+        } catch {
+          json = undefined; // For example a BigInt: the calls that joined load it again.
+        }
+      }
+      return { value, json };
+    });
+    // Do not leave result unhandled: when the versions cannot be read, nothing awaits it.
+    result.catch(() => undefined);
+    const load: Load = { dependencies, result };
+    this.loads.set(loadKey, load);
+    try {
+      try {
+        await dependencies;
+      } catch (error) {
+        // Do not let a cache error fail the call: the cache only saves a call to factory().
+        this._warnNotCached(key, error);
+        return await factory();
+      }
+      return (await result).value as T;
+    } finally {
+      // A later call may have replaced this load: remove only our own.
+      if (this.loads.get(loadKey) === load) {
+        this.loads.delete(loadKey);
+      }
+    }
   }
 
   /**

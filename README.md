@@ -100,6 +100,8 @@ const posts = await this.cacheDependencyService.getOrSet(
 > If you already have the data, use `set()`.
 
 - On a cache hit, the factory is not called.
+- Concurrent calls for the same key and dependency keys in one app instance share one factory call, unless a dependency key was invalidated after it started. The calls that join it get a copy of its data, as from a cache hit. Each app instance still calls the factory once.
+- The calls that share a factory call wait for it: if it never settles, neither do they. Give the factory's queries a timeout.
 - A `null` or `undefined` result is not cached.
 - If the factory throws, nothing is cached and the error is passed on.
 - If the cache cannot be read or written, `getOrSet()` logs a warning and returns the result of the factory without caching it.
