@@ -62,6 +62,16 @@ describe.each(cacheManagerVersions)(
 
         expect(await service.get('key')).toBeNull();
       });
+
+      it('accepts a new dependency key given twice', async () => {
+        await service.set('key', 'value', null, ['dep', 'dep']);
+
+        expect(await service.get('key')).toBe('value');
+
+        await service.invalidate('dep');
+
+        expect(await service.get('key')).toBeNull();
+      });
     });
 
     describe('invalidate', () => {
@@ -399,6 +409,17 @@ describe.each(cacheManagerVersions)(
           expect(await service.get('key')).toBe('data');
         },
       );
+
+      it('caches the data when a new dependency key is given twice', async () => {
+        const factory = jest.fn(() => 'data');
+
+        await service.getOrSet('key', factory, null, ['dep', 'dep']);
+
+        expect(
+          await service.getOrSet('key', factory, null, ['dep', 'dep']),
+        ).toBe('data');
+        expect(factory).toHaveBeenCalledTimes(1);
+      });
 
       it.each([
         ['null', null],
@@ -835,8 +856,16 @@ describe.each(cacheManagerVersions)(
     });
 
     describe('unexpected data in the cache', () => {
+      let warn: jest.SpyInstance;
+      let consoleError: jest.SpyInstance;
+
       beforeEach(() => {
-        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        warn = jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+        consoleError = jest
+          .spyOn(console, 'error')
+          .mockImplementation(() => undefined);
       });
 
       it.each([
@@ -846,6 +875,27 @@ describe.each(cacheManagerVersions)(
         await cache.set(dataKey('key'), raw);
 
         expect(await service.get('key')).toBeNull();
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining(`Could not read ${dataKey('key')}:`),
+        );
+        expect(consoleError).not.toHaveBeenCalled();
+      });
+
+      it('returns null when a dependency key cannot be read', async () => {
+        await service.set('key', 'data', null, ['dep']);
+        const get = cache.get;
+        jest
+          .spyOn(cache, 'get')
+          .mockImplementation(key =>
+            key === dependencyKey('dep')
+              ? Promise.reject(new Error('Simulated store read failure'))
+              : get(key),
+          );
+
+        expect(await service.get('key')).toBeNull();
+        expect(warn).toHaveBeenCalledWith(
+          `Could not read ${dataKey('key')}: Simulated store read failure (read as a cache miss)`,
+        );
       });
     });
   },

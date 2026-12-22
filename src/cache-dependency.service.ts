@@ -214,6 +214,8 @@ export class CacheDependencyService {
   /**
    * Get cached data
    * @param key string cache key
+   * @return the data, or null on a miss. An entry that cannot be read, for example not JSON, is
+   * read as a miss and logged as a warning. Rejects if the cache throws when reading the entry.
    */
   public async get<T>(key: string): Promise<T | null> {
     const cacheKey = this._buildDataCacheKey(key);
@@ -226,8 +228,11 @@ export class CacheDependencyService {
         if (isValid) {
           return data[0];
         }
-      } catch (e) {
-        console.error('Invalid JSON:', e instanceof Error ? e.message : e);
+      } catch (error) {
+        // Do not let an entry that cannot be read fail the call: read it as a miss.
+        this.logger.warn(
+          `Could not read ${cacheKey}: ${error instanceof Error ? error.message : String(error)} (read as a cache miss)`,
+        );
       }
     }
     return null;
@@ -498,7 +503,13 @@ export class CacheDependencyService {
     const keys = Array.isArray(dependencyKeys)
       ? dependencyKeys
       : [dependencyKeys];
-    return keys.map(dependency => this._buildDependencyCacheKey(dependency));
+    // Do not keep a key twice: when it is new, only its first copy would get a version, and the
+    // entry would read as a miss.
+    return [
+      ...new Set(
+        keys.map(dependency => this._buildDependencyCacheKey(dependency)),
+      ),
+    ];
   }
 
   /**
