@@ -92,6 +92,13 @@ const posts = await this.cacheDependencyService.getOrSet(
 );
 ```
 
+> **Note:** Pass a function that loads the data, not the data itself. Loading the data first and passing it in would:
+>
+> - query the database on every call, even when the entry is cached;
+> - read the versions after the data was loaded, so the old data can be cached as fresh, as with `set()` above.
+>
+> If you already have the data, use `set()`.
+
 - On a cache hit, the factory is not called.
 - A `null` or `undefined` result is not cached.
 - If the factory throws, nothing is cached and the error is passed on.
