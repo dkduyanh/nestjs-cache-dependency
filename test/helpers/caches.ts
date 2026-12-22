@@ -49,6 +49,13 @@ class FlakyMap extends Map<string, unknown> {
     }
     return super.set(key, value);
   }
+
+  delete(key: string): boolean {
+    if (this.failWrites) {
+      throw new Error('Simulated store write failure');
+    }
+    return super.delete(key);
+  }
 }
 
 /**

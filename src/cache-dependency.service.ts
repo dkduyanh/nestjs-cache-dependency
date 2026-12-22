@@ -41,6 +41,8 @@ export class CacheDependencyService {
   /**
    * Get cached data, or load it with `factory` and cache it with dependency keys.
    * Safe against an invalidate() that runs while `factory` is loading the data.
+   * If the cache cannot be read or written, logs a warning and returns the result of `factory`
+   * without caching it: only an error from `factory` rejects.
    * @param key string cache key
    * @param factory loads the data on a cache miss; a null or undefined result is not cached
    * @param ttl Time to live in milliseconds: 0 never expires, null uses the cache's default
@@ -53,20 +55,29 @@ export class CacheDependencyService {
     ttl: number | null,
     dependencyKeys: string | string[],
   ): Promise<T> {
-    const cached = await this.get<T>(key);
-    if (!isNil(cached)) {
-      return cached;
-    }
+    let dependencies: Dependency[];
+    try {
+      const cached = await this.get<T>(key);
+      if (!isNil(cached)) {
+        return cached;
+      }
 
-    // Rule: read the dependency versions BEFORE calling factory(), never after.
-    // If invalidate() runs while factory() is loading, the entry keeps the old versions and the
-    // next get() drops it. Reading them at set() time would mark the stale data as fresh.
-    const dependencies: Dependency[] = await this._generateDependencyVersions(
-      this._buildDependencyCacheKeys(dependencyKeys),
-    );
+      // Rule: read the dependency versions BEFORE calling factory(), never after.
+      // If invalidate() runs while factory() is loading, the entry keeps the old versions and the
+      // next get() drops it. Reading them at set() time would mark the stale data as fresh.
+      dependencies = await this._generateDependencyVersions(
+        this._buildDependencyCacheKeys(dependencyKeys),
+      );
+    } catch (error) {
+      // Do not let a cache error fail the call: the cache only saves a call to factory().
+      this._warnNotCached(key, error);
+      return await factory();
+    }
     const value = await factory();
     if (!isNil(value)) {
-      await this._setWithDependencies(key, value, ttl, dependencies);
+      await this._setWithDependencies(key, value, ttl, dependencies).catch(
+        (error: unknown) => this._warnNotCached(key, error),
+      );
     }
     return value;
   }
@@ -96,10 +107,29 @@ export class CacheDependencyService {
   /**
    * Delete cached data without invalidate dependencies
    * @param key string cache key
+   * @return TRUE when the entry is no longer in the cache, FALSE when the cache still holds it
+   * (for example when the store could not delete it). Rejects if the cache throws.
    */
   public async delete(key: string): Promise<boolean> {
     const cacheKey = this._buildDataCacheKey(key);
-    return await this.cacheManager.del(cacheKey);
+    await this.cacheManager.del(cacheKey);
+    // Do not trust cache.del() resolving: Keyv swallows a failed delete (Keyv 5 by default, Keyv 6
+    // once an 'error' listener is attached), so the entry would still be served. Read back instead.
+    // Trade-off: one more round-trip, and a set() of the same key between the two calls reads as a
+    // failure.
+    if (!isNil(await this.cacheManager.get(cacheKey))) {
+      this.logger.warn(
+        `Could not delete ${cacheKey}: the cache still holds it`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private _warnNotCached(key: string, error: unknown): void {
+    this.logger.warn(
+      `Could not cache ${this._buildDataCacheKey(key)}: ${error instanceof Error ? error.message : String(error)} (the data from factory was returned without caching it)`,
+    );
   }
 
   /**

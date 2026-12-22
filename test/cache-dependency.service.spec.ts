@@ -25,6 +25,18 @@ describe.each(cacheManagerVersions)(
       service = new CacheDependencyService(cache);
     });
 
+    const createServiceWithFlakyStore = (options?: {
+      throwOnErrors?: boolean;
+    }) => {
+      const store = createFlakyStore(options);
+      const flakyCache = createCache({ stores: [store.keyv] });
+      return {
+        store,
+        cache: flakyCache,
+        service: new CacheDependencyService(flakyCache),
+      };
+    };
+
     describe('set / get', () => {
       it('returns null for a key that was never cached', async () => {
         expect(await service.get('missing')).toBeNull();
@@ -150,18 +162,6 @@ describe.each(cacheManagerVersions)(
           .spyOn(Logger.prototype, 'warn')
           .mockImplementation(() => undefined);
       });
-
-      const createServiceWithFlakyStore = (options?: {
-        throwOnErrors?: boolean;
-      }) => {
-        const store = createFlakyStore(options);
-        const flakyCache = createCache({ stores: [store.keyv] });
-        return {
-          store,
-          cache: flakyCache,
-          service: new CacheDependencyService(flakyCache),
-        };
-      };
 
       it('returns false when the store fails to write', async () => {
         const { store, service } = createServiceWithFlakyStore();
@@ -438,6 +438,78 @@ describe.each(cacheManagerVersions)(
         expect(await service.get('key')).toBeNull();
       });
 
+      describe('when the cache fails', () => {
+        let warn: jest.SpyInstance;
+
+        beforeEach(() => {
+          warn = jest
+            .spyOn(Logger.prototype, 'warn')
+            .mockImplementation(() => undefined);
+        });
+
+        it('returns the loaded data when the cache cannot be written', async () => {
+          const { store, service } = createServiceWithFlakyStore({
+            throwOnErrors: true,
+          });
+          await service.invalidate('dep');
+          store.failWrites(true);
+          const factory = jest.fn(() => 'data');
+
+          expect(await service.getOrSet('key', factory, null, ['dep'])).toBe(
+            'data',
+          );
+
+          expect(factory).toHaveBeenCalledTimes(1);
+          expect(await service.get('key')).toBeNull();
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining(`Could not cache ${dataKey('key')}:`),
+          );
+        });
+
+        it('returns the loaded data when a new dependency key cannot be written', async () => {
+          const { store, service } = createServiceWithFlakyStore({
+            throwOnErrors: true,
+          });
+          store.failWrites(true);
+          const factory = jest.fn(() => 'data');
+
+          expect(await service.getOrSet('key', factory, null, ['dep'])).toBe(
+            'data',
+          );
+
+          expect(factory).toHaveBeenCalledTimes(1);
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining(`Could not cache ${dataKey('key')}:`),
+          );
+        });
+
+        it('returns the loaded data when the cache cannot be read', async () => {
+          jest
+            .spyOn(cache, 'get')
+            .mockRejectedValue(new Error('Simulated store read failure'));
+
+          expect(
+            await service.getOrSet('key', () => 'data', null, ['dep']),
+          ).toBe('data');
+
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining(`Could not cache ${dataKey('key')}:`),
+          );
+        });
+
+        it('passes on an error from factory', async () => {
+          const { store, service } = createServiceWithFlakyStore({
+            throwOnErrors: true,
+          });
+          store.failWrites(true);
+          const factory = () => Promise.reject(new Error('database is down'));
+
+          await expect(
+            service.getOrSet('key', factory, null, ['dep']),
+          ).rejects.toThrow('database is down');
+        });
+      });
+
       it('expires an entry after ttl milliseconds', async () => {
         await service.getOrSet('key', () => 'value', 1_000, ['dep']);
 
@@ -458,6 +530,44 @@ describe.each(cacheManagerVersions)(
 
         expect(await service.get('posts:page:1')).toBeNull();
         expect(await service.get('posts:page:2')).toBe('two');
+      });
+
+      it('returns true once the entry is gone', async () => {
+        await service.set('posts:page:1', 'one', null, ['posts']);
+
+        expect(await service.delete('posts:page:1')).toBe(true);
+        expect(await service.delete('never-cached')).toBe(true);
+      });
+
+      it('returns false when the store fails to delete', async () => {
+        const warn = jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+        const { store, service } = createServiceWithFlakyStore();
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+
+        store.failWrites(true);
+
+        expect(await service.delete('posts:page:1')).toBe(false);
+        expect(await service.get('posts:page:1')).toBe('stale');
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `Could not delete ${dataKey('posts:page:1')}:`,
+          ),
+        );
+      });
+
+      it('rejects when the store is set to throw on errors', async () => {
+        const { store, service } = createServiceWithFlakyStore({
+          throwOnErrors: true,
+        });
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+
+        store.failWrites(true);
+
+        await expect(service.delete('posts:page:1')).rejects.toThrow(
+          'Simulated store write failure',
+        );
       });
     });
 
