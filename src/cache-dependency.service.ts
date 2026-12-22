@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import * as isEqual from 'lodash.isequal';
@@ -7,6 +7,8 @@ import { isNil } from "@nestjs/common/utils/shared.utils";
 
 @Injectable()
 export class CacheDependencyService {
+  private readonly logger = new Logger(CacheDependencyService.name);
+
   constructor(
     @Inject(CACHE_MANAGER)
     private cacheManager: Cache,
@@ -100,7 +102,13 @@ export class CacheDependencyService {
   /**
    * Invalidates all the cached data items that are associated with any of the specified dependencies.
    * @param dependencyKeys Array of dependency keys
-   * @return TRUE on success, FALSE otherwise.
+   * @return TRUE when every dependency now holds a new version, FALSE otherwise
+   * (for example when the cache could not be written). Rejects if the cache throws.
+   *
+   * Trade-off: to catch a write the cache swallowed, each call reads every dependency key before
+   * and after writing it, on every call, not only on failure. The keys are sent together, so a
+   * call costs 3 round-trips to the store however many keys it has (2 of them for the checks).
+   * With several stores, only the store that answers the read first is checked.
    */
   public async invalidate(
     dependencyKeys: string | Array<string>,
@@ -112,9 +120,25 @@ export class CacheDependencyService {
       dependencyKeys = dependencyKeys.map(e => {
         return this._buildDependencyCacheKey(e);
       });
+      // Do not trust cache.set() resolving: Keyv swallows a failed write (Keyv 5 by default, Keyv 6
+      // once an 'error' listener is attached), so the old version stays and stale entries remain
+      // valid. Read back instead.
+      const before = await this._getDependencyVersions(dependencyKeys);
       //touch to change dependency versions
       await this._updateDependencyVersions(dependencyKeys);
-      return true;
+      const after = await this._getDependencyVersions(dependencyKeys);
+      // Rule: invalidated means the dependency now holds a version, and not the one it held before.
+      // Do not compare with the version written here: a concurrent invalidate() may have replaced
+      // it, which still invalidates the old entries.
+      const failed = after.filter(
+        (d, i) => isNil(d.version) || d.version === before[i].version,
+      );
+      if (failed.length > 0) {
+        this.logger.warn(
+          `Could not invalidate ${failed.map(d => d.key).join(', ')}: the cache did not store a new version, entries that depend on it may still be served`,
+        );
+      }
+      return failed.length === 0;
     }
     return false;
   }
@@ -169,16 +193,14 @@ export class CacheDependencyService {
   protected async _getDependencyVersions(
     dependencyKeys: Array<string>,
   ): Promise<Dependency[]> {
-    const itemObjects: Dependency[] = [];
-    if (Array.isArray(dependencyKeys) && dependencyKeys.length > 0) {
-      for (const e of dependencyKeys) {
-        itemObjects.push({
-          key: e,
-          version: await this.cacheManager.get(e),
-        });
-      }
+    if (!Array.isArray(dependencyKeys) || dependencyKeys.length === 0) {
+      return [];
     }
-    return itemObjects;
+    // Do not await one get() per key in turn: each one is a round-trip to the store. Send them together.
+    const versions = await Promise.all(
+      dependencyKeys.map(key => this.cacheManager.get<string>(key)),
+    );
+    return dependencyKeys.map((key, i) => ({ key, version: versions[i] }));
   }
 
   /**
@@ -191,18 +213,17 @@ export class CacheDependencyService {
   protected async _updateDependencyVersions(
     dependencyKeys: Array<string>,
   ): Promise<Dependency[]> {
-    const itemObjects = [];
+    if (!Array.isArray(dependencyKeys) || dependencyKeys.length === 0) {
+      return [];
+    }
     // Do not use `String(Date.now())`: it repeats within the same millisecond, so an
     // invalidation could write the same version again and stale entries would stay valid.
     const version = randomUUID();
-
-    if (Array.isArray(dependencyKeys) && dependencyKeys.length > 0) {
-      for (let i = 0; i < dependencyKeys.length; i++) {
-        await this.cacheManager.set(dependencyKeys[i], version, 0);
-        itemObjects.push({ key: dependencyKeys[i], version: version });
-      }
-    }
-    return itemObjects;
+    // Do not await one set() per key in turn: each one is a round-trip to the store. Send them together.
+    await Promise.all(
+      dependencyKeys.map(key => this.cacheManager.set(key, version, 0)),
+    );
+    return dependencyKeys.map(key => ({ key, version }));
   }
 
   /**

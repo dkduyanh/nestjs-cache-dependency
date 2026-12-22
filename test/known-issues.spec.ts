@@ -13,11 +13,7 @@
  */
 import { Keyv } from 'keyv';
 import { CacheDependencyService } from '../src';
-import {
-  cacheManagerVersions,
-  createStoreWithFailingWrites,
-  dependencyKey,
-} from './helpers/caches';
+import { cacheManagerVersions, dependencyKey } from './helpers/caches';
 import { useFakeClock } from './helpers/clock';
 
 const strict = process.env.KNOWN_BUGS === 'strict';
@@ -51,24 +47,6 @@ describe.each(cacheManagerVersions)(
         await instanceB.invalidate('posts');
 
         expect(await instanceA.get('posts:page:1')).toBeNull();
-      },
-    );
-
-    knownBug()(
-      'invalidate must not report success when the store fails to write',
-      async () => {
-        const store = createStoreWithFailingWrites();
-        const service = new CacheDependencyService(
-          createCache({ stores: [store.keyv] }),
-        );
-        await service.set('posts:page:1', 'stale', null, ['posts']);
-
-        store.failWrites(true);
-        const result = await service
-          .invalidate('posts')
-          .catch(() => 'rejected');
-
-        expect(result).not.toBe(true);
       },
     );
 

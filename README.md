@@ -84,3 +84,25 @@ const posts = await this.cacheDependencyService.getOrSet(
 - A `null` or `undefined` result is not cached.
 - If the factory throws, nothing is cached and the error is passed on.
 - Call `invalidate()` after the database write is committed, not inside the transaction.
+
+## When an invalidation fails
+
+`invalidate()` returns `false` when it cannot confirm that every dependency key now holds a new version, for example when Redis rejects the write (`OOM`, `READONLY` after a failover) or cannot be reached. It also logs a warning. Entries that depend on those keys may then still be served. Depending on how Keyv is set up, the same failure can make `invalidate()` reject instead, so handle both:
+
+```typescript
+await this.postRepository.save(post);
+const invalidated = await this.cacheDependencyService
+  .invalidate('posts')
+  .catch(() => false);
+if (!invalidated) {
+  // retry, or report it
+}
+```
+
+- Set a TTL on cached data, so that stale data expires even if an invalidation is lost.
+- Whether a store error rejects depends on Keyv. When it does, `set()` and `getOrSet()` also reject if the cache cannot be written.
+  - Keyv 5 hides it, unless `throwOnErrors` is enabled on both Keyv and the store adapter. `createKeyv(url, { throwOnErrors: true })` from `@keyv/redis` 5 does both.
+  - Keyv 6 rejects when no `error` listener is attached, and hides the error once one is.
+- Attach an error listener to each Keyv store (`keyv.on('error', ...)`), especially with Keyv 6 and `nonBlocking: true`: without one, a failed background write is an unhandled rejection, which stops Node by default.
+- To confirm the result, `invalidate()` reads the dependency keys before and after writing them. All keys are sent together, so a call costs 3 round-trips to the store however many keys it has.
+- With several stores (`stores: [memory, redis]`) or `nonBlocking: true`, the result only reflects the store that answers the read first.

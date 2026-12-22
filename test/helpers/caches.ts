@@ -1,6 +1,6 @@
 import { Cache, createCache as createCacheV7 } from 'cache-manager';
 import { createCache as createCacheV6 } from 'cache-manager-v6';
-import { Keyv } from 'keyv';
+import { Keyv, KeyvStoreAdapter } from 'keyv';
 
 export interface CacheOptions {
   stores?: Keyv[];
@@ -31,8 +31,16 @@ export const cacheManagerVersions: CacheManagerVersion[] = [
 export const dataKey = (key: string): string => `D_${key}`;
 export const dependencyKey = (key: string): string => `T_${key}`;
 
-class MapWithFailingWrites extends Map<string, unknown> {
+class FlakyMap extends Map<string, unknown> {
+  failReads = false;
   failWrites = false;
+
+  get(key: string): unknown {
+    if (this.failReads) {
+      throw new Error('Simulated store read failure');
+    }
+    return super.get(key);
+  }
 
   set(key: string, value: unknown): this {
     if (this.failWrites) {
@@ -43,21 +51,100 @@ class MapWithFailingWrites extends Map<string, unknown> {
 }
 
 /**
- * A Keyv store whose writes can be made to fail, like a Redis store that loses
- * its connection.
+ * A Keyv store whose reads and writes can be made to fail, like a Redis store
+ * that loses its connection or rejects writes (OOM, READONLY replica).
+ *
+ * Keyv 5, which these tests use, catches these errors by default and resolves
+ * `false` without logging anything, and cache-manager ignores that `false`: the
+ * caller sees a success. With `throwOnErrors: true`, Keyv rethrows them instead,
+ * as Keyv 6 does when no 'error' listener is attached.
  */
-export function createStoreWithFailingWrites(): {
+export function createFlakyStore(options: { throwOnErrors?: boolean } = {}): {
   keyv: Keyv;
+  failReads(value: boolean): void;
   failWrites(value: boolean): void;
 } {
-  const map = new MapWithFailingWrites();
-  const keyv = new Keyv({ store: map });
-  // Keyv reports store errors as 'error' events; without a listener Node treats them as unhandled.
-  keyv.on('error', () => undefined);
+  const map = new FlakyMap();
+  const keyv = new Keyv({ store: map, throwOnErrors: options.throwOnErrors });
   return {
     keyv,
+    failReads: value => {
+      map.failReads = value;
+    },
     failWrites: value => {
       map.failWrites = value;
+    },
+  };
+}
+
+/** Counts how many calls of one kind are in flight at the same time. */
+class InFlight {
+  private current = 0;
+  max = 0;
+
+  async track<T>(operation: () => T): Promise<T> {
+    this.current++;
+    this.max = Math.max(this.max, this.current);
+    try {
+      // Answer on a later turn of the event loop, like a store across a network.
+      await new Promise(resolve => setImmediate(resolve));
+      return operation();
+    } finally {
+      this.current--;
+    }
+  }
+}
+
+class SlowStore implements KeyvStoreAdapter {
+  opts = {};
+  reads = new InFlight();
+  writes = new InFlight();
+  private readonly map = new Map<string, any>();
+
+  get(key: string): Promise<any> {
+    return this.reads.track(() => this.map.get(key));
+  }
+
+  set(key: string, value: unknown): Promise<boolean> {
+    return this.writes.track(() => {
+      this.map.set(key, value);
+      return true;
+    });
+  }
+
+  delete(key: string): Promise<boolean> {
+    return this.writes.track(() => this.map.delete(key));
+  }
+
+  async clear(): Promise<void> {
+    this.map.clear();
+  }
+
+  on(): this {
+    return this;
+  }
+}
+
+/**
+ * A Keyv store that answers asynchronously, like a network store, and records
+ * the most reads and writes it had in flight at once. Calls sent one after the
+ * other never overlap, so a maximum of 1 means one round-trip per key.
+ */
+export function createRoundTripTrackingStore(): {
+  keyv: Keyv;
+  maxReadsAtOnce(): number;
+  maxWritesAtOnce(): number;
+  reset(): void;
+} {
+  const store = new SlowStore();
+  const keyv = new Keyv({ store });
+  return {
+    keyv,
+    maxReadsAtOnce: () => store.reads.max,
+    maxWritesAtOnce: () => store.writes.max,
+    reset: () => {
+      store.reads = new InFlight();
+      store.writes = new InFlight();
     },
   };
 }

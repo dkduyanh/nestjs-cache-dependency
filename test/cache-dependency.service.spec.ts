@@ -1,6 +1,13 @@
+import { Logger } from '@nestjs/common';
 import { Cache } from 'cache-manager';
 import { CacheDependencyService } from '../src';
-import { cacheManagerVersions, dataKey, dependencyKey } from './helpers/caches';
+import {
+  cacheManagerVersions,
+  createFlakyStore,
+  createRoundTripTrackingStore,
+  dataKey,
+  dependencyKey,
+} from './helpers/caches';
 import { FakeClock, useFakeClock } from './helpers/clock';
 
 describe.each(cacheManagerVersions)(
@@ -123,6 +130,142 @@ describe.each(cacheManagerVersions)(
       it('returns true when given at least one key', async () => {
         expect(await service.invalidate('posts')).toBe(true);
         expect(await service.invalidate(['posts', 'users'])).toBe(true);
+      });
+    });
+
+    // Keyv can swallow store errors (Keyv 5 by default, Keyv 6 once an 'error' listener is
+    // attached), so invalidate() confirms its writes by reading back.
+    describe('invalidate result', () => {
+      let warn: jest.SpyInstance;
+
+      beforeEach(() => {
+        warn = jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+      });
+
+      const createServiceWithFlakyStore = (options?: {
+        throwOnErrors?: boolean;
+      }) => {
+        const store = createFlakyStore(options);
+        const flakyCache = createCache({ stores: [store.keyv] });
+        return {
+          store,
+          cache: flakyCache,
+          service: new CacheDependencyService(flakyCache),
+        };
+      };
+
+      it('returns false when the store fails to write', async () => {
+        const { store, service } = createServiceWithFlakyStore();
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+
+        store.failWrites(true);
+
+        expect(await service.invalidate('posts')).toBe(false);
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `Could not invalidate ${dependencyKey('posts')}:`,
+          ),
+        );
+      });
+
+      it('returns false when the store can be neither read nor written', async () => {
+        const { store, service } = createServiceWithFlakyStore();
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+
+        store.failReads(true);
+        store.failWrites(true);
+
+        expect(await service.invalidate('posts')).toBe(false);
+      });
+
+      it('returns false when the store goes down during the invalidation', async () => {
+        const { store, cache, service } = createServiceWithFlakyStore();
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+        const set = cache.set;
+        jest.spyOn(cache, 'set').mockImplementation((key, value, ttl) => {
+          store.failReads(true);
+          store.failWrites(true);
+          return set(key, value, ttl);
+        });
+
+        expect(await service.invalidate('posts')).toBe(false);
+      });
+
+      it('returns true and invalidates once the store recovers', async () => {
+        const { store, service } = createServiceWithFlakyStore();
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+        store.failWrites(true);
+        await service.invalidate('posts');
+
+        store.failWrites(false);
+
+        expect(await service.invalidate('posts')).toBe(true);
+        expect(await service.get('posts:page:1')).toBeNull();
+      });
+
+      it('returns true for two invalidations of the same key at the same time', async () => {
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+
+        const results = await Promise.all([
+          service.invalidate('posts'),
+          service.invalidate('posts'),
+        ]);
+
+        expect(results).toEqual([true, true]);
+        expect(await service.get('posts:page:1')).toBeNull();
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it('rejects when the store is set to throw on errors', async () => {
+        const { store, service } = createServiceWithFlakyStore({
+          throwOnErrors: true,
+        });
+        await service.set('posts:page:1', 'stale', null, ['posts']);
+
+        store.failWrites(true);
+
+        await expect(service.invalidate('posts')).rejects.toThrow(
+          'Simulated store write failure',
+        );
+      });
+    });
+
+    // Rule: send the reads and writes of all dependency keys together, never one key after the
+    // other: each call is a round-trip to the store, so N keys would cost N round-trips.
+    describe('round-trips to the store', () => {
+      const dependencies = ['posts', 'users', 'tags'];
+      let store: ReturnType<typeof createRoundTripTrackingStore>;
+      let trackedService: CacheDependencyService;
+
+      beforeEach(async () => {
+        store = createRoundTripTrackingStore();
+        trackedService = new CacheDependencyService(
+          createCache({ stores: [store.keyv] }),
+        );
+        await trackedService.set('posts:page:1', 'data', null, dependencies);
+        store.reset();
+      });
+
+      it('reads and writes all dependency keys at once in invalidate()', async () => {
+        expect(await trackedService.invalidate(dependencies)).toBe(true);
+
+        expect(store.maxReadsAtOnce()).toBe(dependencies.length);
+        expect(store.maxWritesAtOnce()).toBe(dependencies.length);
+      });
+
+      it('reads all dependency keys at once in get()', async () => {
+        expect(await trackedService.get('posts:page:1')).toBe('data');
+
+        expect(store.maxReadsAtOnce()).toBe(dependencies.length);
+      });
+
+      it('reads and creates all new dependency keys at once in set()', async () => {
+        await trackedService.set('users:page:1', 'data', null, ['a', 'b', 'c']);
+
+        expect(store.maxReadsAtOnce()).toBe(3);
+        expect(store.maxWritesAtOnce()).toBe(3);
       });
     });
 
