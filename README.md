@@ -14,6 +14,12 @@ It is useful in case we have a lot of relevant data such as a list with paginati
 $ npm i --save nestjs-cache-dependency
 ```
 
+NestJS 12 and `@nestjs/cache-manager` 12 need Node.js `^20.19.5 || ^22.17.0 || >=24.1.0`.
+
+> **Note:** If an ES module app must run on Node.js 20.19.0–20.19.4, 22.12–22.16 or 24.0, put `import '@nestjs/cache-manager';` on the first line of `main.ts`. Otherwise it can fail to start with `ERR_REQUIRE_CYCLE_MODULE` or `Cannot access 'CACHE_MANAGER' before initialization`.
+
+For NestJS 9, use `nestjs-cache-dependency@2`.
+
 ## Usage
 
 Register `CacheDependencyModule`:
