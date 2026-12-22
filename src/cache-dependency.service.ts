@@ -323,9 +323,8 @@ export class CacheDependencyService {
     dependencyKeys: Array<string>,
   ): Promise<Dependency[]> {
     //Find all current dependencies
-    let currentDependencies: Dependency[] = await this._getDependencyVersions(
-      dependencyKeys,
-    );
+    let currentDependencies: Dependency[] =
+      await this._getDependencyVersions(dependencyKeys);
 
     //Find all unavailable dependencies, which don't have version (version token).
     //Do not check only `=== undefined`: cache-manager v6 returns null for a missing key (v7 returns
@@ -446,9 +445,8 @@ export class CacheDependencyService {
       else {
         const stored: Dependency[] = cachedData[1];
         const dependencyKeys = stored.map(e => e.key);
-        const dependencies: Dependency[] = await this._getDependencyVersions(
-          dependencyKeys,
-        );
+        const dependencies: Dependency[] =
+          await this._getDependencyVersions(dependencyKeys);
         // Rule: a missing version, stored or current, never counts as a match.
         // Otherwise an entry cached before its dependency key existed (stored null) would become
         // valid again once that key is evicted (current null on cache-manager v6), serving stale data.
