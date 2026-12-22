@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
-import * as isEqual from 'lodash.isequal';
 
 // Do not import isNil from @nestjs/common/utils: it is not public API and may stop resolving in a
 // later NestJS.
@@ -88,7 +87,7 @@ export class CacheDependencyService {
           return data[0];
         }
       } catch (e) {
-        console.error("Invalid JSON:", e.message);
+        console.error('Invalid JSON:', e instanceof Error ? e.message : e);
       }
     }
     return null;
@@ -281,17 +280,23 @@ export class CacheDependencyService {
       }
       //verify dependency by checking if dependency versions have been changed?
       else {
-        const dependencyKeys = cachedData[1].map(e => e.key);
+        const stored: Dependency[] = cachedData[1];
+        const dependencyKeys = stored.map(e => e.key);
         const dependencies: Dependency[] = await this._getDependencyVersions(
           dependencyKeys,
         );
         // Rule: a missing version, stored or current, never counts as a match.
         // Otherwise an entry cached before its dependency key existed (stored null) would become
         // valid again once that key is evicted (current null on cache-manager v6), serving stale data.
-        const hasMissingVersion = [...cachedData[1], ...dependencies].some(
-          d => isNil(d?.version),
+        const hasMissingVersion = [...stored, ...dependencies].some(d =>
+          isNil(d?.version),
         );
-        if (!hasMissingVersion && isEqual(dependencies, cachedData[1])) {
+        // Compare the versions key by key. Do not use lodash.isequal: it is deprecated, and
+        // `import * as isEqual` is not callable once esModuleInterop is on.
+        const unchanged = dependencies.every(
+          (d, i) => d.version === stored[i].version,
+        );
+        if (!hasMissingVersion && unchanged) {
           isValid = true;
         }
       }
@@ -368,5 +373,6 @@ export class CacheDependencyService {
 
 export type Dependency = {
   key: string;
-  version: string;
+  // Missing when the dependency key is not in the cache: cache-manager 6 returns null, 7 undefined.
+  version?: string | null;
 };

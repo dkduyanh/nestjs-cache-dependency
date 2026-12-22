@@ -31,9 +31,6 @@
     "url": "https://github.com/dkduyanh/nestjs-cache-dependency/issues"
   },
   "homepage": "https://github.com/dkduyanh/nestjs-cache-dependency#readme",
-  "dependencies": {
-    "lodash.isequal": "^4.5.0"
-  },
   "devDependencies": {
     "@nestjs/cache-manager": "^12.0.5",
     "@nestjs/common": "^11.2.14",

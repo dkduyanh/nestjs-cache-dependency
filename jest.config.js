@@ -9,9 +9,6 @@ module.exports = {
       'ts-jest',
       {
         tsconfig: '<rootDir>/tsconfig.spec.json',
-        // Tests must compile with the same module settings as the published build
-        // (esModuleInterop off), so silence ts-jest's hint to turn it on.
-        diagnostics: { ignoreCodes: [151001] },
       },
     ],
     // NestJS 12 and @nestjs/cache-manager 12 are ESM only: see test/esm-to-cjs.js.

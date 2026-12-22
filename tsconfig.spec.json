@@ -2,7 +2,10 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "incremental": false,
+    "rootDir": ".",
     "types": ["jest", "node"]
   },
-  "include": ["src", "test"]
+  "include": ["src", "test"],
+  // Do not inherit "**/*.spec.ts" from tsconfig.json: tsc would skip every test file.
+  "exclude": ["node_modules"]
 }

@@ -81,6 +81,13 @@ describe.each(cacheManagerVersions)(
         expect(await service.get('feed')).toBeNull();
       });
 
+      it('keeps an entry whose dependencies hold different versions', async () => {
+        await service.invalidate('posts');
+        await service.set('feed', 'data', null, ['users', 'posts']);
+
+        expect(await service.get('feed')).toBe('data');
+      });
+
       it.each([
         ['an empty array', []],
         ['null', null],
@@ -381,7 +388,13 @@ describe.each(cacheManagerVersions)(
       ])(
         'accepts dependency keys given as %s',
         async (_label, dependencyKeys) => {
-          await service.getOrSet('key', () => 'data', null, dependencyKeys);
+          // null is not in the type, but a JavaScript caller can pass it.
+          await service.getOrSet(
+            'key',
+            () => 'data',
+            null,
+            dependencyKeys as string | string[],
+          );
 
           expect(await service.get('key')).toBe('data');
         },

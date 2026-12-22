@@ -2,8 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "incremental": false,
-    "inlineSources": true,
-    "types": ["node"]
+    "inlineSources": true
   },
   "exclude": ["node_modules", "test", "dist", "**/*spec.ts"]
 }
